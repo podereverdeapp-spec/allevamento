@@ -19,6 +19,8 @@ import {
   leggiDocumento, leggiPagamento, pdfLeggibile, partitaIvaAccettabile, partitaIvaPulita, codiceFiscaleValido, altraCarta,
 } from "./spese_lettura";
 import { inviaSpesa, mettiInCoda, erroreDiRete } from "./spese_coda";
+import { caricaStrumenti as caricaElenco, cifreDi, sogliaGialla, cartaSocieta } from "./spese_strumenti";   // v150
+import RegistraStrumento from "./spese_registra";   // v150 — versione 392
 
 // natura dell'operazione con IVA 0 (codici della fattura elettronica)
 const NATURE = [["N1", "Escluse ex articolo 15"], ["N2.1", "Non soggette: articoli da 7 a 7-septies"], ["N2.2", "Non soggette: altri casi"],
@@ -50,7 +52,6 @@ const ISTRUZIONI_ONLINE = [
 const dataIt = (d) => (d ? `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}` : "");
 const euroN = (n) => (n == null ? "—" : euro(Math.round(Number(n) * 100)));
 const centInput = (c) => (c == null ? "" : (c / 100).toFixed(2).replace(".", ","));
-const cifreDi = (nome) => { const m = String(nome || "").match(/\b(\d{4})\b/); return m ? m[1] : null; };
 const emetteRicevuta = (strumento, tipo) => tipo === "Acquisto online" || (strumento && !SENZA_RICEVUTA_PAGAMENTO.includes(strumento));
 const trattini = (s) => String(s || "").trim().toLowerCase().replace(/\s+/g, " ");
 
@@ -87,7 +88,7 @@ function Scelta({ voci, valore, onScegli, colonne = 2 }) {
 }
 function Avviso({ tipo = "info", children }) {
   const col = { ok: [C.green, "#E8F5E9"], ko: [C.red, "#FDECEA"], giallo: [C.yellow, "#FEF9E7"], info: [C.blue, "#EAF2FB"] }[tipo];
-  return <div style={{ border: `1.5px solid ${col[0]}`, background: col[1], color: col[0], borderRadius: 10, padding: "10px 12px", fontSize: 14, fontWeight: 600, margin: "8px 0", whiteSpace: "pre-wrap" }}>{children}</div>;
+  return <div style={{ border: `1.5px solid ${col[0]}`, background: col[1], color: col[0], borderRadius: 10, padding: "10px 12px", fontSize: 14, fontWeight: 600, margin: "8px 0", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{children}</div>;
 }
 function SceltaFile({ accept, capture, onFile, children, colore, pieno, disabled }) {
   const rif = useRef(null);
@@ -146,6 +147,7 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
   const [datiDel, setDatiDel] = useState(null);            // ora dei numeri mostrati se senza rete
   const [erroreStrumenti, setErroreStrumenti] = useState("");
   const [fatturaAperta, setFatturaAperta] = useState(false);
+  const [registra, setRegistra] = useState(false);          // v150: scheda «Registra uno strumento della società»
   const [qr, setQr] = useState(null);
 
   // ---- passo 3: documento
@@ -179,37 +181,9 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
   // ------------------------------------------------------------------ passo 1: caricamento
   const caricaStrumenti = async () => {
     setErroreStrumenti("");
-    const att = await supabase.rpc("ci_spese_strumenti_attivi");
-    if (att.error) {
-      // senza rete: ultimi numeri salvati nel telefono
-      try {
-        const salvati = JSON.parse(localStorage.getItem("spese_strumenti_" + utente) || "null");
-        if (salvati) { setStrumenti(salvati.elenco); setDatiDel(salvati.ora); return; }
-      } catch (e) { /* memoria non disponibile */ }
-      setErroreStrumenti(erroreDiRete(att.error) ? t("Niente rete: riprova più tardi.") : att.error.message);
-      setStrumenti([]);
-      return;
-    }
-    const elenco = (att.data || []).map((r) => ({ nome: r.nome, cartella: r.cartella, limite: null, resta: null, nota: null }));
-    // numeri: ci_spese_residui() (nuova); se non c'è ancora, ci_contanti_saldi() e ci_strumenti_stato()
-    const res = await supabase.rpc("ci_spese_residui");
-    if (!res.error && Array.isArray(res.data)) {
-      for (const r of res.data) {
-        const x = elenco.find((e) => e.nome === r.strumento);
-        if (x) Object.assign(x, { limite: r.limite, resta: r.resta, nota: r.nota });
-      }
-    } else {
-      const [sal, sta] = await Promise.all([supabase.rpc("ci_contanti_saldi"), supabase.rpc("ci_strumenti_stato")]);
-      const mio = ((sal.data || []).find((r) => r.persona === utente)) || null;
-      for (const x of elenco) {
-        if (x.nome === "Contanti" && mio) { x.limite = mio.saldo; x.resta = mio.saldo; }
-        if (x.nome === "Carta di debito 1894" && sta.data && sta.data.carta_1894) { x.limite = sta.data.carta_1894.limite; x.resta = sta.data.carta_1894.residuo; }
-        if (x.nome === "Carta prepagata 8006" && sta.data && sta.data.carta_8006) { x.resta = sta.data.carta_8006.saldo ?? sta.data.carta_8006.residuo ?? null; }
-        if (SOLDI_PROPRI.includes(x.nome)) x.nota = "Soldi tuoi: ti saranno rimborsati";
-      }
-    }
-    setStrumenti(elenco); setDatiDel(null);
-    try { localStorage.setItem("spese_strumenti_" + utente, JSON.stringify({ elenco, ora: new Date().toLocaleTimeString("it-IT", { timeZone: "Europe/Rome", hour: "2-digit", minute: "2-digit" }) })); } catch (e) { /* niente */ }
+    const r = await caricaElenco(utente);     // spese_strumenti.js: database, oppure il telefono senza rete
+    setStrumenti(r.elenco); setDatiDel(r.ora);
+    if (r.errore) setErroreStrumenti(r.errore === "rete" ? t("Niente rete: riprova più tardi.") : r.errore);
   };
   useEffect(() => {
     caricaStrumenti();
@@ -405,7 +379,7 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
     if (Object.keys(agg).length) cambia(agg);
   };
   const stessoDocumento = () => impostaPagamento({ byte: documento.byte, tipo: "pdf", anteprima: documento.anteprime[0], letto: { cent: centesimi(s.importo), cifre: null }, stesso: true });
-  const cifreStrumento = s.pagatoCon === "La mia carta" ? null : cifreDi(s.pagatoCon);
+  const cifreStrumento = s.pagatoCon === "La mia carta" ? null : cifreDi(strumento || s.pagatoCon);
   const avvisiPagamento = () => {
     const a = [];
     if (!pagamento || pagamento.stesso) return a;
@@ -535,11 +509,14 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
         {strumenti && strumenti.length === 0 && !erroreStrumenti && <Avviso tipo="ko">{t("Non hai strumenti abilitati: chiedi all'amministrazione")}</Avviso>}
         {strumenti && strumenti.map((x) => {
           const scelto = s.pagatoCon === x.nome;
-          const giallo = x.nome === "Carta di debito 1894" && x.resta != null && Number(x.resta) < 1600;
+          const soglia = sogliaGialla(x);
+          const giallo = soglia != null && x.resta != null && Number(x.resta) < soglia;
           const corpo = (
             <>
               <div style={{ fontSize: 16, fontWeight: 800 }}>{t(x.nome)}</div>
-              {x.limite != null || x.resta != null ? (
+              {x.esercente && <div style={{ fontSize: 13, opacity: 0.85 }}>{x.esercente}</div>}
+              {cartaSocieta(x) && x.limite == null && x.resta == null ? <div style={{ fontSize: 13, marginTop: 4, opacity: 0.85 }}>{t("Limite: da inserire dall'amministrazione")}</div>
+              : x.limite != null || x.resta != null ? (
                 <div style={{ fontSize: 15, marginTop: 4 }}>
                   {x.nome !== "Contanti" && x.limite != null && <span>{t("Limite")} <b>{euroN(x.limite)}</b> · </span>}
                   {x.nome === "Contanti" && <span>{t("In carico")} · </span>}
@@ -564,6 +541,8 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
             </div>
           );
         })}
+        {!registra && <Tasto pieno={false} onClick={() => setRegistra(true)}>➕ {t("Registra uno strumento della società")}</Tasto>}
+        {registra && <RegistraStrumento onChiudi={() => setRegistra(false)} onFatto={async () => { setRegistra(false); await caricaStrumenti(); }} />}
         <Tasto pieno={false} colore={C.blue} onClick={async () => { setFatturaAperta(!fatturaAperta); if (!qr) { try { setQr(await qrImmagine(DATI_FATTURA.map((d) => d[1]).join("\n"))); } catch (e) { setQr("errore"); } } }}>🧾 {t("Dati per la fattura")}</Tasto>
         {fatturaAperta && (
           <div style={{ border: `1.5px solid ${C.blue}`, borderRadius: 12, padding: 12, margin: "4px 0 10px" }}>
@@ -839,7 +818,7 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
   // ---- PASSO 7: riepilogo
   const restaDopo = strumento && strumento.resta != null && centImporto != null
     ? (s.pagatoCon === "Contanti" && s.resto ? 0 : Number(strumento.resta) - centImporto / 100) : null;
-  const oltreLimite = s.pagatoCon === "Carta di debito 1894" && restaDopo != null && restaDopo < 0;
+  const oltreLimite = sogliaGialla(strumento) != null && restaDopo != null && restaDopo < 0;   // avviso rosso: stessi strumenti dell'avviso giallo
   const righe = [
     [t("Strumento"), `${t(s.pagatoCon)}${s.resto ? " + " + t("resto pagato da me") : ""}${restaDopo != null ? ` · ${t("resta dopo")}: ${euroN(restaDopo)}` : ""}`, 1],
     [t("Documento"), `${t(s.tipo)}${s.tipo === "Ricevuta" ? " – " + t(s.tipoRicevuta) : ""}${s.tipoAltro ? ": " + s.tipoAltro : ""}`, 2],
@@ -862,7 +841,7 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
         {s.pagatoCon === "Contanti" && s.resto && contantiInCarico != null && (
           <Avviso>{t("dalla cassa")} <b>{euro(centImporto - quotaDaMeCent)}</b> – {t("messo da te")} <b>{euro(quotaDaMeCent)}</b></Avviso>
         )}
-        {oltreLimite && <Avviso tipo="ko">⚠ {t("La spesa supera quanto resta sulla carta 1894: la banca potrebbe rifiutare il pagamento.")}</Avviso>}
+        {oltreLimite && <Avviso tipo="ko">⚠ {t("La spesa supera quanto resta su {s}: la banca potrebbe rifiutare il pagamento.", { s: t(s.pagatoCon) })}</Avviso>}
         {chiediQuota && (
           <Avviso tipo="giallo">
             {t("Hai {a} di contanti: il resto, {b}, è pagato da te?", { a: euroN(contantiInCarico), b: euro(centImporto - Math.round(contantiInCarico * 100)) })}

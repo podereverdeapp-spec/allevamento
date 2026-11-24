@@ -17,7 +17,13 @@ export const CARTELLA = {
   "La mia carta": "PAGATE DALLE PERSONE",
   "Carta di credito personale": "PAGATE DALLE PERSONE",
 };
-const cartellaDi = (s) => s.cartella || CARTELLA[s.pagatoCon];
+// v150: una carta registrata dall'app ha la cartella «CARTA NNNN» (lettera del Tenente del 20/11 ore 22:20, punto 4)
+const cartellaDi = (s) => {
+  if (s.cartella) return s.cartella;
+  if (CARTELLA[s.pagatoCon]) return CARTELLA[s.pagatoCon];
+  const m = String(s.pagatoCon || "").match(/\b(\d{4})\b/);
+  return m ? `CARTA ${m[1]}` : "PAGATE DALLE PERSONE";
+};
 const base = (s) => `${cartellaDi(s)}/${s.data.slice(0, 4)}/${s.data.slice(5, 7)}/${s.impronta}`;
 export const percorsoPdf = (s) => `${base(s)}.pdf`;
 export const percorsoPagamento = (s) => `${base(s)}-pagamento.${s.pagamentoTipo === "pdf" ? "pdf" : "jpg"}`;
@@ -82,7 +88,21 @@ export function parametriRegistra(s) {
 // spesa: tutti i campi raccolti nei passi 1–7, più pdf (Uint8Array), impronta, pagamento (Uint8Array|null),
 // pagamentoTipo ("jpg"|"pdf"), foto (Uint8Array|null).
 // Restituisce { esito: "salvata", numero } | { esito: "doppione", messaggio } | { esito: "rete" } | { esito: "errore", messaggio }
+// v150: testo del database per uno strumento spento o annullato (firme della 392, lettera del Tenente del 21/11 ore 02:55)
+const nonAttivo = (nome) => `Lo strumento «${nome}» non è attivo: sceglierne un altro o chiedere all'ufficio`;
+// v150: prima di caricare i file si rilegge ci_spese_strumenti_attivi() (lettera 21/11 02:55, anomalia 1).
+// Restituisce true / false, oppure null se l'elenco non si legge (decide poi il database).
+async function eAttivo(nome) {
+  const r = await supabase.rpc("ci_spese_strumenti_attivi");
+  if (r.error) { if (erroreDiRete(r.error)) throw r.error; return null; }
+  return (r.data || []).some((x) => x.nome === nome);
+}
+const rifiutoArchivio = (e) => /row-level security/i.test(String((e && (e.message || e.error)) || ""));
+
 export async function inviaSpesa(spesa) {
+  try {
+    if ((await eAttivo(spesa.pagatoCon)) === false) return { esito: "errore", messaggio: nonAttivo(spesa.pagatoCon) };
+  } catch (e) { return { esito: "rete" }; }
   try {
     if (spesa.pdf) await carica(percorsoPdf(spesa), spesa.pdf, "application/pdf");
     if (spesa.pagamento) await carica(percorsoPagamento(spesa), spesa.pagamento, spesa.pagamentoTipo === "pdf" ? "application/pdf" : "image/jpeg");
@@ -90,6 +110,13 @@ export async function inviaSpesa(spesa) {
     if (spesa.insegna) await carica(percorsoInsegna(spesa), spesa.insegna, "image/jpeg");
   } catch (e) {
     if (erroreDiRete(e)) return { esito: "rete" };
+    // l'archivio rifiuta con il suo testo fisso: se lo strumento non è più fra gli attivi, il messaggio è quello del database
+    if (rifiutoArchivio(e)) {
+      let att = null;
+      try { att = await eAttivo(spesa.pagatoCon); } catch (x) { return { esito: "rete" }; }
+      if (att === false) return { esito: "errore", messaggio: nonAttivo(spesa.pagatoCon) };
+      return { esito: "errore", messaggio: "L'archivio non ha accettato i file della spesa (" + ((e && e.message) || String(e)) + ")" };
+    }
     return { esito: "errore", messaggio: (e && e.message) || String(e) };
   }
   let risposta;

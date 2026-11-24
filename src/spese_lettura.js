@@ -9,7 +9,7 @@
 // Partita IVA come la vuole il database della 391 (lettera del Tenente 20/11 13:10, punto 8):
 // si toglie «P.IVA», «IT» e gli spazi; italiana = 11 cifre con il carattere di controllo;
 // estera = codice del Paese davanti (UE più CH, GB, NO, SM, US, CN).
-const PAESI = "AT|BE|BG|CY|CZ|DE|DK|EE|EL|GR|ES|FI|FR|HR|HU|IE|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI|CH|GB|NO|SM|US|CN";
+const PAESI = "AT|BE|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR|HR|HU|IE|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI|CH|GB|NO|SM|US|CN";
 export function partitaIvaPulita(v) {
   let x = String(v || "").toUpperCase().replace(/P\.?\s*IVA|PARTITA\s*IVA|VAT/g, "").replace(/[^A-Z0-9]/g, "");
   if (/^IT\d{11}$/.test(x)) x = x.slice(2);

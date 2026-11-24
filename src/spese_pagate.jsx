@@ -19,6 +19,8 @@ import { caricaOpenCV, apriFoto, angoliTuttaFoto, trovaAngoli, raddrizza, bianco
 import { leggiDocumento } from "./spese_lettura";
 import { ARCHIVIO, CARTELLA, elencoCoda, togliDallaCoda, aggiornaInCoda, riprovaCoda, erroreDiRete } from "./spese_coda";
 import NuovaSpesa from "./spese_nuova";   // v149 — passi 1–8 della nuova spesa
+import RegistraStrumento from "./spese_registra";   // v150 — versione 392
+import { caricaStrumenti as caricaElenco, sogliaGialla, cartaSocieta, cifreDi, annullaStrumento, speseInCodaDi, registraPrelievo, salvaNelTelefono, dalTelefono, DA_CAMBIARE } from "./spese_strumenti";
 
 const C = { primary: "#5C3D1E", border: "#D4C4A8", muted: "#8B7355", bg: "#F5F0E8", red: "#C0392B",
   green: "#2E7D32", orange: "#E67E22", yellow: "#B7950B", grey: "#7F8C8D", blue: "#1F6FB2", text: "#2D1B0E" };
@@ -50,7 +52,7 @@ function Tasto({ children, onClick, colore = C.primary, pieno = true, disabled, 
 }
 function Avviso({ tipo = "info", children }) {
   const col = { ok: [C.green, "#E8F5E9"], ko: [C.red, "#FDECEA"], giallo: [C.yellow, "#FEF9E7"], info: [C.blue, "#EAF2FB"] }[tipo];
-  return <div style={{ border: `1.5px solid ${col[0]}`, background: col[1], color: col[0], borderRadius: 10, padding: "10px 12px", fontSize: 14, fontWeight: 600, margin: "8px 0", whiteSpace: "pre-wrap" }}>{children}</div>;
+  return <div style={{ border: `1.5px solid ${col[0]}`, background: col[1], color: col[0], borderRadius: 10, padding: "10px 12px", fontSize: 14, fontWeight: 600, margin: "8px 0", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{children}</div>;
 }
 function Bollino({ stato }) {
   return <span style={{ background: COLORE_STATO[stato] || C.grey, color: "#FFF", borderRadius: 8, padding: "2px 8px", fontSize: 12, fontWeight: 700,
@@ -131,10 +133,13 @@ function LeMieSpese({ utente, giro, onCambio }) {
   const [errore, setErrore] = useState("");
   const [messaggio, setMessaggio] = useState("");
   const [riprovo, setRiprovo] = useState(false);
+  const [attivi, setAttivi] = useState(null);       // v150: nomi degli strumenti attivi della persona (null = non letti)
 
   const carica = async () => {
     setErrore("");
-    setCoda(await elencoCoda(utente));
+    const cd = await elencoCoda(utente);
+    setCoda(cd);
+    if (cd.some((v) => v.ultimoErrore)) { const r = await caricaElenco(utente); setAttivi(r.ora || r.errore ? null : r.elenco.map((x) => x.nome)); }
     // la lettura del database mostra anche le spese degli altri a chi gestisce i conti: qui solo le proprie
     const { data, error } = await supabase.from("ci_spese").select("*").eq("salvata_da", utente).order("salvata_il", { ascending: false }).limit(200);
     if (error) { setErrore(error.message); setSpese([]); return; }
@@ -173,6 +178,7 @@ function LeMieSpese({ utente, giro, onCambio }) {
               )}
               {v.ultimoErrore && /^DOPPIONE:/.test(v.ultimoErrore) && <MotivoDoppione voce={v} utente={utente} onFatto={() => { if (onCambio) onCambio(); else carica(); }} />}
               {v.ultimoErrore && !/^DOPPIONE:/.test(v.ultimoErrore) && <Avviso tipo="ko">{t("Non salvata")}: {v.ultimoErrore}</Avviso>}
+              {v.ultimoErrore && (DA_CAMBIARE.test(v.ultimoErrore) || (attivi && !attivi.includes(v.pagatoCon))) && <CambiaStrumento voce={v} utente={utente} onFatto={() => { if (onCambio) onCambio(); else carica(); }} />}
               {v.ultimoErrore && <Tasto pieno={false} colore={C.red} onClick={async () => { await togliDallaCoda(v.chiave); if (onCambio) onCambio(); else carica(); }}>{t("Togli dal telefono")}</Tasto>}
             </div>
           ))}
@@ -198,6 +204,41 @@ function LeMieSpese({ utente, giro, onCambio }) {
           {aperta === s.id && <DettaglioSpesa spesa={s} domande={domande[s.id] || []} onCambio={() => { if (onCambio) onCambio(); else carica(); }} />}
         </div>
       ))}
+    </div>
+  );
+}
+
+// v150 — spesa rimasta nel telefono fermata perché lo strumento non è più attivo (registrazione annullata):
+// la persona sceglie un altro strumento e la rimanda (lettera del Tenente del 20/11 ore 22:38). I file si ricaricano
+// nella cartella del nuovo strumento, perché il percorso nasce dalla cartella.
+function CambiaStrumento({ voce, utente, onFatto }) {
+  const [elenco, setElenco] = useState(null);
+  const [scelto, setScelto] = useState("");
+  const [lavoro, setLavoro] = useState(false);
+  const [errore, setErrore] = useState("");
+  useEffect(() => { (async () => { const r = await caricaElenco(utente); setElenco((r.elenco || []).filter((x) => x.nome !== "Contanti" && x.nome !== voce.pagatoCon)); })(); }, [utente, voce.pagatoCon]);
+  const rimanda = async () => {
+    const x = elenco.find((e) => e.nome === scelto);
+    if (!x) return;
+    setLavoro(true); setErrore("");
+    await aggiornaInCoda({ ...voce, pagatoCon: x.nome, cartella: x.cartella, quotaDaMe: 0, ultimoErrore: null });
+    const r = await riprovaCoda(utente, voce.chiave);
+    const mio = r.find((y) => y.voce.chiave === voce.chiave);
+    setLavoro(false);
+    if (mio && mio.esito === "rete") setErrore(t("Ancora niente rete: riprova più tardi."));
+    onFatto();
+  };
+  return (
+    <div style={{ border: `1.5px solid ${C.orange}`, borderRadius: 10, padding: 10, margin: "6px 0" }}>
+      <div style={{ fontSize: 14, fontWeight: 700 }}>{t("Scegli un altro strumento e rimanda la spesa")}</div>
+      {elenco === null ? <div style={st.piccolo}>{t("Caricamento...")}</div> : (
+        <select style={st.campo} value={scelto} onChange={(e) => setScelto(e.target.value)}>
+          <option value="">—</option>
+          {elenco.map((x) => <option key={x.nome} value={x.nome}>{t(x.nome)}</option>)}
+        </select>
+      )}
+      <Tasto disabled={!scelto || lavoro} onClick={rimanda}>{lavoro ? t("Invio…") : t("Rimanda con questo strumento")}</Tasto>
+      {errore && <Avviso tipo="ko">{errore}</Avviso>}
     </div>
   );
 }
@@ -251,7 +292,7 @@ function DettaglioSpesa({ spesa, domande, onCambio }) {
         {spesa.pagamento_percorso && <Tasto pieno={false} colore={C.blue} onClick={() => apri(spesa.pagamento_percorso)}>💳 {t("Ricevuta del pagamento")}</Tasto>}
         {spesa.foto_percorso && <Tasto pieno={false} colore={C.blue} onClick={() => apri(spesa.foto_percorso)}>📸 {t("Foto dell'oggetto")}</Tasto>}
       </div>
-      {spesa.stato === "Da controllare" && <RifaiFoto spesa={spesa} onCambio={onCambio} />}
+      {(spesa.stato === "Da controllare" || spesa.stato === "Da chiarire") && <RifaiFoto spesa={spesa} onCambio={onCambio} />}   {/* v152 — anche «Da chiarire» (decisione del Dott. Bizzarri 24/11 15:41) */}
       {domande.length > 0 && (
         <div style={{ margin: "8px 0" }}>
           {domande.map((d) => (
@@ -297,7 +338,7 @@ function RifaiFoto({ spesa, onCambio }) {
   // CARTELLA/anno/mese: dal PDF; per «Altro» senza documento dagli altri file della spesa
   const unFile = spesa.pdf_percorso || spesa.pagamento_percorso || spesa.foto_percorso || "";
   const dd = String(spesa.data_documento || "");
-  const cartella = unFile ? String(unFile).split("/").slice(0, 3).join("/") : `${CARTELLA[spesa.pagato_con] || "PAGATE DALLE PERSONE"}/${dd.slice(0, 4)}/${dd.slice(5, 7)}`;
+  const cartella = unFile ? String(unFile).split("/").slice(0, 3).join("/") : `${CARTELLA[spesa.pagato_con] || (cifreDi(spesa.pagato_con) ? `CARTA ${cifreDi(spesa.pagato_con)}` : "PAGATE DALLE PERSONE")}/${dd.slice(0, 4)}/${dd.slice(5, 7)}`;
   const voci = [["documento", "Il documento"], ...(spesa.pagamento_percorso || !["Contanti", "Pagato da me"].includes(spesa.pagato_con) ? [["pagamento", "La ricevuta del pagamento"]] : []), ...(spesa.foto_percorso || spesa.bene ? [["bene", "La foto del bene"]] : [])];
   const nuovoFile = async (file) => {
     setErrore(""); setFatto(""); setLavoro(t("Preparo il file…"));
@@ -320,9 +361,15 @@ function RifaiFoto({ spesa, onCambio }) {
       const impronta = md5(byte);
       // nomi dei file (lettera del Tenente del 20/11 ore 12:28, punto 4): il vecchio file resta come traccia
       const improntaDoc = (String(unFile).split("/").pop().match(/^[0-9a-f]{32}/) || [""])[0];
-      const percorso = quale === "documento" ? `${cartella}/${impronta}.pdf`
-        : improntaDoc ? `${cartella}/${improntaDoc}-${quale === "pagamento" ? "pagamento" : "oggetto"}-${impronta}.${tipo}`
-        : `${cartella}/${impronta}-${quale === "pagamento" ? "pagamento" : "oggetto"}-${impronta}.${tipo}`;   // senza file: la stessa impronta due volte
+      // v150: la cartella è quella che dà ci_spese_cartella (una spesa spostata dall'ufficio su un'altra carta
+      // mette le foto rifatte nella cartella della carta nuova: lettera del Tenente del 21/11 ore 02:55, punto 2)
+      let dove = cartella;
+      const cc = await supabase.rpc("ci_spese_cartella", { p_pagato_con: spesa.pagato_con });
+      if (cc.error && erroreDiRete(cc.error)) throw cc.error;
+      if (!cc.error && typeof cc.data === "string" && cc.data && dd.length >= 7) dove = `${cc.data}/${dd.slice(0, 4)}/${dd.slice(5, 7)}`;
+      const percorso = quale === "documento" ? `${dove}/${impronta}.pdf`
+        : improntaDoc ? `${dove}/${improntaDoc}-${quale === "pagamento" ? "pagamento" : "oggetto"}-${impronta}.${tipo}`
+        : `${dove}/${impronta}-${quale === "pagamento" ? "pagamento" : "oggetto"}-${impronta}.${tipo}`;   // senza file: la stessa impronta due volte
       setLavoro(t("Salvo…"));
       const up = await supabase.storage.from(ARCHIVIO).upload(percorso, new Blob([byte], { type: tipo === "pdf" ? "application/pdf" : "image/jpeg" }), { contentType: tipo === "pdf" ? "application/pdf" : "image/jpeg", upsert: false });
       if (up.error && !/already exists|duplicate/i.test(up.error.message || "") && String(up.error.statusCode) !== "409") throw up.error;
@@ -364,6 +411,8 @@ function IMieiContanti({ utente }) {
   const [movimenti, setMovimenti] = useState([]);
   const [persone, setPersone] = useState([]);
   const [modulo, setModulo] = useState("");          // "prelievo" | "consegna"
+  const [carte, setCarte] = useState([]);            // v150: carte della società della persona
+  const [carta, setCarta] = useState("");
   const [importo, setImporto] = useState("");
   const [data, setData] = useState(oggiRoma());
   const [nota, setNota] = useState("");
@@ -387,6 +436,11 @@ function IMieiContanti({ utente }) {
     setPersone(p.data || []);
   };
   useEffect(() => { carica(); }, [utente]);
+  useEffect(() => { (async () => {
+    const r = await caricaElenco(utente);
+    const c = (r.elenco || []).filter(cartaSocieta);
+    setCarte(c); if (c.length === 1) setCarta(c[0].nome);
+  })(); }, [utente]);
 
   const nomeDi = (id) => (persone.find((p) => p.profilo_id === id) || {}).nome || t("altra persona");
   const chiudi = () => { setModulo(""); setImporto(""); setData(oggiRoma()); setNota(""); setAChi(""); setRicevuta(null); setErrore(""); };
@@ -398,6 +452,7 @@ function IMieiContanti({ utente }) {
     setLavoro(true); setErrore(""); setFatto("");
     try {
       if (modulo === "prelievo") {
+        if (!carta) { setLavoro(false); setErrore(t("Scegli la carta del prelievo")); return; }
         if (!ricevuta) { setLavoro(false); setErrore(t("Manca la foto della ricevuta del bancomat")); return; }
         let foto = null;
         {
@@ -406,9 +461,9 @@ function IMieiContanti({ utente }) {
           const { error } = await supabase.storage.from(ARCHIVIO).upload(foto, new Blob([ricevuta.jpeg], { type: "image/jpeg" }), { contentType: "image/jpeg", upsert: false });
           if (error && !/already exists|duplicate/i.test(error.message || "") && String(error.statusCode) !== "409") throw error;
         }
-        const { data: r, error } = await supabase.rpc("ci_prelievo_registra", { p_data: data, p_importo: cent / 100, p_foto_percorso: foto, p_nota: nota.trim() || null });
+        const { data: r, error } = await registraPrelievo({ data, importo: cent / 100, foto, nota: nota.trim() || null, strumento: carta });
         if (error) throw error;
-        setFatto(t("Prelievo registrato") + (r && r.codice_attesa ? ` (${r.codice_attesa})` : ""));
+        setFatto(t("Prelievo registrato") + (r && r.strumento ? ` – ${t(r.strumento)}` : "") + (r && r.codice_attesa ? ` (${r.codice_attesa})` : ""));
       } else {
         if (!aChi) { setLavoro(false); setErrore(t("Scegli chi riceve i contanti")); return; }
         const { error } = await supabase.rpc("ci_contanti_consegna", { p_a_persona: aChi, p_data: data, p_importo: cent / 100, p_nota: nota.trim() || null });
@@ -464,14 +519,23 @@ function IMieiContanti({ utente }) {
       <div style={st.scheda}>
         {!modulo && (
           <>
-            <Tasto grande onClick={() => { chiudi(); setModulo("prelievo"); }}>🏧 {t("Prelievo con la carta 1894")}</Tasto>
+            <Tasto grande disabled={!carte.length} onClick={() => { chiudi(); setModulo("prelievo"); }}>🏧 {t("Prelievo con una carta della società")}</Tasto>
             <Tasto grande pieno={false} onClick={() => { chiudi(); setModulo("consegna"); }}>🤝 {t("Consegna a un'altra persona")}</Tasto>
             <div style={st.piccolo}>{t("Anche la restituzione in ufficio è una consegna: si consegna a chi tiene la cassa.")}</div>
           </>
         )}
         {modulo && (
           <>
-            <div style={st.titolo}>{modulo === "prelievo" ? "🏧 " + t("Prelievo con la carta 1894") : "🤝 " + t("Consegna a un'altra persona")}</div>
+            <div style={st.titolo}>{modulo === "prelievo" ? "🏧 " + t("Prelievo con una carta della società") : "🤝 " + t("Consegna a un'altra persona")}</div>
+            {modulo === "prelievo" && (
+              <>
+                <label style={st.etichetta}>{t("Carta del prelievo")}</label>
+                <select style={st.campo} value={carta} onChange={(e) => setCarta(e.target.value)}>
+                  <option value="">—</option>
+                  {carte.map((x) => <option key={x.nome} value={x.nome}>{t(x.nome)}{x.esercente ? ` · ${x.esercente}` : ""}</option>)}
+                </select>
+              </>
+            )}
             {modulo === "consegna" && (
               <>
                 <label style={st.etichetta}>{t("A chi")}</label>
@@ -491,7 +555,7 @@ function IMieiContanti({ utente }) {
             {ricevuta && <div style={{ ...st.piccolo, color: C.green }}>✓ {t("Foto della ricevuta pronta")}</div>}
             <label style={st.etichetta}>{t("Nota (facoltativa)")}</label>
             <input style={st.campo} value={nota} onChange={(e) => setNota(e.target.value)} />
-            <Tasto grande colore={C.green} disabled={lavoro || (modulo === "prelievo" && !ricevuta)} onClick={registra}>{lavoro ? t("Salvo…") : t("Registra")}</Tasto>
+            <Tasto grande colore={C.green} disabled={lavoro || (modulo === "prelievo" && (!ricevuta || !carta))} onClick={registra}>{lavoro ? t("Salvo…") : t("Registra")}</Tasto>
             <Tasto pieno={false} onClick={chiudi}>{t("Annulla")}</Tasto>
           </>
         )}
@@ -536,31 +600,34 @@ function IMieiContanti({ utente }) {
 // STRUMENTI DI PAGAMENTO
 // ============================================================================
 function Strumenti({ utente }) {
-  const [elenco, setElenco] = useState(null);       // [{ nome, limite, resta, nota }]
+  const [elenco, setElenco] = useState(null);       // [{ nome, cartella, tipo, esercente, ultime_cifre, registrato_da_me, limite, resta, nota, soglia_gialla }]
   const [errore, setErrore] = useState("");
   const [aperto, setAperto] = useState(null);
   const [spese, setSpese] = useState(null);
   const [erroreSpese, setErroreSpese] = useState("");
-  useEffect(() => {
-    (async () => {
-      const att = await supabase.rpc("ci_spese_strumenti_attivi");
-      if (att.error) { setErrore(erroreDiRete(att.error) ? t("Niente rete: riprova più tardi.") : att.error.message); setElenco([]); return; }
-      const l = (att.data || []).map((r) => ({ nome: r.nome, limite: null, resta: null, nota: null }));
-      const res = await supabase.rpc("ci_spese_residui");
-      if (!res.error && Array.isArray(res.data)) {
-        for (const r of res.data) { const x = l.find((e) => e.nome === r.strumento); if (x) Object.assign(x, { limite: r.limite, resta: r.resta, nota: r.nota }); }
-      } else {
-        const [sal, sta] = await Promise.all([supabase.rpc("ci_contanti_saldi"), supabase.rpc("ci_strumenti_stato")]);
-        const mio = ((sal.data || []).find((r) => r.persona === utente)) || null;
-        for (const x of l) {
-          if (x.nome === "Contanti" && mio) { x.limite = mio.saldo; x.resta = mio.saldo; }
-          if (x.nome === "Carta di debito 1894" && sta.data && sta.data.carta_1894) { x.limite = sta.data.carta_1894.limite; x.resta = sta.data.carta_1894.residuo; }
-          if (SOLDI_PROPRI.includes(x.nome)) x.nota = "Soldi tuoi: ti saranno rimborsati";
-        }
-      }
-      setElenco(l);
-    })();
-  }, [utente]);
+  const [registra, setRegistra] = useState(false);    // v150
+  const [annullo, setAnnullo] = useState(null);       // v150: { nome, inCoda }
+  const [lavoro, setLavoro] = useState(false);
+  const [fatto, setFatto] = useState("");
+  const carica = async () => {
+    const r = await caricaElenco(utente);
+    setElenco(r.elenco);
+    setErrore(r.errore ? (r.errore === "rete" ? t("Niente rete: riprova più tardi.") : r.errore) : "");
+  };
+  useEffect(() => { carica(); }, [utente]);
+  const chiediAnnullo = async (x) => { setFatto(""); setErrore(""); setAnnullo({ nome: x.nome, cifre: cifreDi(x), inCoda: await speseInCodaDi(utente, x.nome) }); };
+  const annulla = async () => {
+    setLavoro(true);
+    const r = await annullaStrumento(annullo.nome, annullo.motivo);
+    setLavoro(false);
+    if (r.esito === "ok") {
+      // l'elenco salvato nel telefono si aggiorna subito, anche se poi manca la rete
+      const salvati = dalTelefono(utente);
+      if (salvati) salvaNelTelefono(utente, (salvati.elenco || []).filter((e) => e.nome !== annullo.nome));
+      setFatto(t("Registrazione annullata: {n}", { n: t(annullo.nome) })); setAnnullo(null); await carica(); return;
+    }
+    setErrore(r.esito === "rete" ? t("Niente rete: riprova più tardi.") : r.messaggio);
+  };
   const apriSpese = async (nome) => {
     if (aperto === nome) { setAperto(null); return; }
     setAperto(nome); setSpese(null); setErroreSpese("");
@@ -571,21 +638,46 @@ function Strumenti({ utente }) {
   return (
     <div>
       {errore && <div style={st.scheda}><Avviso tipo="ko">{errore}</Avviso></div>}
+      {fatto && <div style={st.scheda}><Avviso tipo="ok">✓ {fatto}</Avviso></div>}
+      {!registra && <div style={{ margin: "10px 12px" }}><Tasto pieno={false} onClick={() => { setFatto(""); setRegistra(true); }}>➕ {t("Registra uno strumento della società")}</Tasto></div>}
+      {registra && <RegistraStrumento onChiudi={() => setRegistra(false)} onFatto={async () => { setRegistra(false); await carica(); }} />}
       {elenco === null && <div style={st.scheda}>{t("Caricamento...")}</div>}
       {elenco && elenco.map((x) => {
-        const giallo = x.nome === "Carta di debito 1894" && x.resta != null && Number(x.resta) < 1600;
+        const soglia = sogliaGialla(x);
+        const giallo = soglia != null && x.resta != null && Number(x.resta) < soglia;
         const rosso = x.resta != null && Number(x.resta) < 0;
         const condivisa = !SOLDI_PROPRI.includes(x.nome) && x.nome !== "Contanti";
         return (
           <div key={x.nome} style={st.scheda}>
             <div style={st.titolo}>💳 {t(x.nome)}</div>
-            {x.limite != null || x.resta != null ? (
+            {x.esercente && <div style={{ fontSize: 13, color: C.muted, marginTop: -6, marginBottom: 6 }}>{x.esercente}</div>}
+            {cartaSocieta(x) && x.limite == null && x.resta == null ? <div style={{ fontSize: 14, color: C.muted }}>{t("Limite: da inserire dall'amministrazione")}</div>
+            : x.limite != null || x.resta != null ? (
               <div style={{ fontSize: 14, lineHeight: 1.8 }}>
                 {x.nome !== "Contanti" && x.limite != null && <>{t("Limite")}: <b>{euroN(x.limite)}</b><br /></>}
                 {x.nome === "Contanti" ? t("In carico") : t("Resta")}: <b style={{ color: rosso ? C.red : giallo ? C.yellow : C.green, fontSize: 20 }}>{euroN(x.resta)}</b>
               </div>
             ) : <div style={{ fontSize: 14, color: C.muted }}>{t(x.nota || "Saldo non disponibile")}</div>}
             {condivisa && <Tasto pieno={false} onClick={() => apriSpese(x.nome)}>{aperto === x.nome ? t("Chiudi") : t("Spese di questo strumento")}</Tasto>}
+            {x.registrato_da_me && (!annullo || annullo.nome !== x.nome) && <Tasto pieno={false} colore={C.red} onClick={() => chiediAnnullo(x)}>{t("Annulla la registrazione")}</Tasto>}
+            {annullo && annullo.nome === x.nome && (
+              annullo.inCoda > 0 ? (
+                <Avviso tipo="ko">
+                  {t("Hai {n} spese con questa carta ancora da inviare: inviale prima di annullare", { n: annullo.inCoda })}
+                  <Tasto pieno={false} onClick={() => setAnnullo(null)}>{t("Chiudi")}</Tasto>
+                </Avviso>
+              ) : (
+                <Avviso tipo="giallo">
+                  {t("Annullare la registrazione di {n}? Dopo potrai registrarla di nuovo", { n: `${t((x.tipo || x.nome.replace(/\s*\d{4}$/, "")))} ****${annullo.cifre || ""}` })}
+                  <input style={{ ...st.campo, fontSize: 15, margin: "8px 0", color: C.text }} value={annullo.motivo || ""} maxLength={200}
+                    onChange={(e) => setAnnullo({ ...annullo, motivo: e.target.value })} placeholder={t("Motivo (facoltativo)")} />
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <Tasto colore={C.red} disabled={lavoro} onClick={annulla}>{lavoro ? t("Salvo…") : t("Sì, annulla")}</Tasto>
+                    <Tasto pieno={false} disabled={lavoro} onClick={() => setAnnullo(null)}>{t("No")}</Tasto>
+                  </div>
+                </Avviso>
+              )
+            )}
             {aperto === x.nome && (
               <div>
                 {erroreSpese && <Avviso tipo="ko">{erroreSpese}</Avviso>}
