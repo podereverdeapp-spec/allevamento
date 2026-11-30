@@ -21,6 +21,7 @@ import {
 import { inviaSpesa, mettiInCoda, erroreDiRete } from "./spese_coda";
 import { caricaStrumenti as caricaElenco, cifreDi, sogliaGialla, cartaSocieta } from "./spese_strumenti";   // v150
 import RegistraStrumento from "./spese_registra";   // v150 — versione 392
+import AnticipoNuovo from "./spese_acconto";   // v153 — acconto o caparra (versione 403)
 
 // natura dell'operazione con IVA 0 (codici della fattura elettronica)
 const NATURE = [["N1", "Escluse ex articolo 15"], ["N2.1", "Non soggette: articoli da 7 a 7-septies"], ["N2.2", "Non soggette: altri casi"],
@@ -148,6 +149,7 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
   const [erroreStrumenti, setErroreStrumenti] = useState("");
   const [fatturaAperta, setFatturaAperta] = useState(false);
   const [registra, setRegistra] = useState(false);          // v150: scheda «Registra uno strumento della società»
+  const [anticipo, setAnticipo] = useState(false);          // v153: giro «Acconto o caparra»
   const [qr, setQr] = useState(null);
 
   // ---- passo 3: documento
@@ -487,6 +489,9 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
   );
   const indietro = (n) => <Tasto pieno={false} onClick={() => { setErrore(""); setPasso(n); }}>← {t("Indietro")}</Tasto>;
 
+  // ---- v153: acconto o caparra (giro a parte, lettera del Tenente del 25/11 ore 12:31)
+  if (anticipo) return <AnticipoNuovo utente={utente} strumentoIniziale={s.resto ? "" : s.pagatoCon} onChiudi={() => { setAnticipo(false); ricomincia(); }} onFatto={onFatto} />;
+
   // ---- PASSO 8: esito
   if (passo === 8 && esito) return (
     <div style={st.scheda}>
@@ -580,6 +585,8 @@ export default function NuovaSpesa({ utente, onFatto, vaiAMie }) {
         <div style={st.scheda}>
           <div style={st.titolo}>2 · {t("Che documento hai")}</div>
           <Scelta voci={TIPI} valore={s.tipo} onScegli={(v) => cambia({ tipo: v, tipoRicevuta: "" })} />
+          {/* v153 — acconto o caparra: soldi dati al fornitore prima della fattura */}
+          <Tasto colore={C.orange} pieno={false} onClick={() => { setErrore(""); setAnticipo(true); }}>💰 {t("Acconto o caparra")}</Tasto>
           {s.tipo === "Ricevuta" && (<><div style={st.etichetta}>{t("Che ricevuta è")}</div><Scelta voci={TIPI_RICEVUTA} valore={s.tipoRicevuta} onScegli={(v) => cambia({ tipoRicevuta: v })} /></>)}
           {(s.tipo === "Altro" || (s.tipo === "Ricevuta" && s.tipoRicevuta === "Altro")) && (
             <><label style={st.etichetta}>{t("Che cosa hai pagato e a chi")}</label>

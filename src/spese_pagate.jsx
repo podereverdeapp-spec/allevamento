@@ -20,6 +20,7 @@ import { leggiDocumento } from "./spese_lettura";
 import { ARCHIVIO, CARTELLA, elencoCoda, togliDallaCoda, aggiornaInCoda, riprovaCoda, erroreDiRete } from "./spese_coda";
 import NuovaSpesa from "./spese_nuova";   // v149 — passi 1–8 della nuova spesa
 import RegistraStrumento from "./spese_registra";   // v150 — versione 392
+import { mieSpeseAnticipi } from "./spese_anticipo";   // v153 — stato degli acconti (versione 403)
 import { caricaStrumenti as caricaElenco, sogliaGialla, cartaSocieta, cifreDi, annullaStrumento, speseInCodaDi, registraPrelievo, salvaNelTelefono, dalTelefono, DA_CAMBIARE } from "./spese_strumenti";
 
 const C = { primary: "#5C3D1E", border: "#D4C4A8", muted: "#8B7355", bg: "#F5F0E8", red: "#C0392B",
@@ -267,6 +268,26 @@ async function apriDallArchivio(percorso) {
   window.open(data.signedUrl, "_blank", "noopener");
 }
 
+// v153 — acconto o caparra: stato letto con ci_mie_spese_anticipi() (lettera del Tenente del 25/11 ore 12:46, punto 4)
+const NOMI_ANTICIPO = { acconto: "Acconto", caparra: "Caparra confirmatoria", caparra_penitenziale: "Caparra penitenziale" };
+const NOMI_STATO_ANTICIPO = { aperto: "Aperto: aspetta la fattura", chiuso: "Chiuso", annullato: "Annullato" };
+function StatoAcconto({ spesa }) {
+  const [riga, setRiga] = useState(undefined);
+  useEffect(() => { let vivo = true; mieSpeseAnticipi().then((r) => { if (vivo) setRiga(r === null ? null : r.find((x) => x.spesa_id === spesa.id) || null); }); return () => { vivo = false; }; }, [spesa.id]);
+  return (
+    <div style={{ background: "#FEF5E7", borderRadius: 10, padding: "8px 10px", margin: "6px 0", fontSize: 14 }}>
+      <b>💰 {t(NOMI_ANTICIPO[spesa.anticipo_tipo] || spesa.anticipo_tipo)}</b>
+      {riga === undefined ? <div style={st.piccolo}>{t("Caricamento...")}</div> : riga === null ? <div style={st.piccolo}>{t("Stato non disponibile")}</div> : <>
+        <div>{t("Stato")}: <b>{t(NOMI_STATO_ANTICIPO[riga.stato] || riga.stato)}</b>{riga.esito ? ` · ${riga.esito}` : ""}</div>
+        {riga.fornitore && <div>{t("Fornitore")}: {riga.fornitore}</div>}
+        {riga.documento && <div>{t("Documento")}: {riga.documento}</div>}
+        {riga.consegna_prevista && <div>{t("Consegna prevista")}: {dataIt(riga.consegna_prevista)}</div>}
+        {riga.residuo != null && <div>{t("Ancora da agganciare a una fattura")}: <b>{euroN(riga.residuo)}</b></div>}
+      </>}
+      <div style={st.piccolo}>{t("Un acconto sbagliato non si corregge: si annulla e si registra di nuovo.")}</div>
+    </div>
+  );
+}
 function DettaglioSpesa({ spesa, domande, onCambio }) {
   const [risposta, setRisposta] = useState("");
   const [motivo, setMotivo] = useState("");
@@ -292,7 +313,8 @@ function DettaglioSpesa({ spesa, domande, onCambio }) {
         {spesa.pagamento_percorso && <Tasto pieno={false} colore={C.blue} onClick={() => apri(spesa.pagamento_percorso)}>💳 {t("Ricevuta del pagamento")}</Tasto>}
         {spesa.foto_percorso && <Tasto pieno={false} colore={C.blue} onClick={() => apri(spesa.foto_percorso)}>📸 {t("Foto dell'oggetto")}</Tasto>}
       </div>
-      {(spesa.stato === "Da controllare" || spesa.stato === "Da chiarire") && <RifaiFoto spesa={spesa} onCambio={onCambio} />}   {/* v152 — anche «Da chiarire» (decisione del Dott. Bizzarri 24/11 15:41) */}
+      {spesa.anticipo_tipo && <StatoAcconto spesa={spesa} />}
+      {(spesa.stato === "Da controllare" || spesa.stato === "Da chiarire") && !spesa.anticipo_tipo && <RifaiFoto spesa={spesa} onCambio={onCambio} />}   {/* v152 — anche «Da chiarire» (decisione del Dott. Bizzarri 24/11 15:41) */}
       {domande.length > 0 && (
         <div style={{ margin: "8px 0" }}>
           {domande.map((d) => (
