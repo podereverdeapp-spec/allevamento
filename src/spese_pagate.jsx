@@ -15,12 +15,13 @@ import { supabase } from "./supabase";
 import { t } from "./i18n";
 import { oggiRoma } from "./dateRoma";
 import { md5 } from "./md5";
-import { caricaOpenCV, apriFoto, angoliTuttaFoto, trovaAngoli, raddrizza, biancoNero, jpegDa, creaPdf, centesimi, euro, leggiTesto, leggiPdf } from "./scanner";
-import { leggiDocumento } from "./spese_lettura";
+import { caricaOpenCV, apriFoto, angoliTuttaFoto, trovaAngoli, raddrizza, raddrizzaDaSolo, biancoNero, jpegDa, creaPdf, centesimi, euro, leggiTesto, leggiPdf } from "./scanner";
+import { leggiDocumento, leggiPagamento, altraCarta } from "./spese_lettura";   // v154 — lettura della ricevuta del bancomat
 import { ARCHIVIO, CARTELLA, elencoCoda, togliDallaCoda, aggiornaInCoda, riprovaCoda, erroreDiRete } from "./spese_coda";
 import NuovaSpesa from "./spese_nuova";   // v149 — passi 1–8 della nuova spesa
 import RegistraStrumento from "./spese_registra";   // v150 — versione 392
 import { mieSpeseAnticipi } from "./spese_anticipo";   // v153 — stato degli acconti (versione 403)
+import IstruzioniSpese from "./spese_istruzioni";   // v154 — pulsante «📖 Istruzioni»
 import { caricaStrumenti as caricaElenco, sogliaGialla, cartaSocieta, cifreDi, annullaStrumento, speseInCodaDi, registraPrelievo, salvaNelTelefono, dalTelefono, DA_CAMBIARE } from "./spese_strumenti";
 
 const C = { primary: "#5C3D1E", border: "#D4C4A8", muted: "#8B7355", bg: "#F5F0E8", red: "#C0392B",
@@ -77,6 +78,7 @@ export default function SpesePagate({ abilitazione, utente, onCambio }) {
   const [daChiarire, setDaChiarire] = useState(0);
   const [inAttesa, setInAttesa] = useState(0);
   const [giro, setGiro] = useState(0);           // cresce a ogni aggiornamento: «Le mie spese» si ricarica
+  const [istruzioni, setIstruzioni] = useState(false);   // v154 — pagina «📖 Istruzioni» aperta
   const contanti = !!abilitazione?.puo_avere_contanti;
 
   const aggiornaContatori = async () => {
@@ -103,6 +105,13 @@ export default function SpesePagate({ abilitazione, utente, onCambio }) {
   ];
   return (
     <div style={{ paddingBottom: 20 }}>
+      {istruzioni && <IstruzioniSpese onChiudi={() => setIstruzioni(false)} />}
+      <div style={{ padding: "12px 12px 0" }}>
+        <button type="button" onClick={() => setIstruzioni(true)}
+          style={{ width: "100%", padding: "11px 10px", borderRadius: 12, fontSize: 15, fontWeight: 800, cursor: "pointer", border: `2px solid ${C.orange}`, background: "#FFF7F0", color: C.primary }}>
+          📖 {t("Istruzioni")}
+        </button>
+      </div>
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, padding: "12px 12px 0" }}>
         {VISTE.map((v) => (
           <button key={v.id} type="button" onClick={() => setVista(v.id)}
@@ -439,7 +448,7 @@ function IMieiContanti({ utente }) {
   const [data, setData] = useState(oggiRoma());
   const [nota, setNota] = useState("");
   const [aChi, setAChi] = useState("");
-  const [ricevuta, setRicevuta] = useState(null);    // { jpeg }
+  const [ricevuta, setRicevuta] = useState(null);    // v154: { byte, tipo: "jpg"|"pdf", letto }
   const [lavoro, setLavoro] = useState(false);
   const [errore, setErrore] = useState("");
   const [fatto, setFatto] = useState("");
@@ -478,9 +487,10 @@ function IMieiContanti({ utente }) {
         if (!ricevuta) { setLavoro(false); setErrore(t("Manca la foto della ricevuta del bancomat")); return; }
         let foto = null;
         {
-          const impronta = md5(ricevuta.jpeg);
-          foto = `PRELIEVI/${data.slice(0, 4)}/${data.slice(5, 7)}/${impronta}.jpg`;
-          const { error } = await supabase.storage.from(ARCHIVIO).upload(foto, new Blob([ricevuta.jpeg], { type: "image/jpeg" }), { contentType: "image/jpeg", upsert: false });
+          const impronta = md5(ricevuta.byte);
+          const tipoFile = ricevuta.tipo === "pdf" ? "application/pdf" : "image/jpeg";
+          foto = `PRELIEVI/${data.slice(0, 4)}/${data.slice(5, 7)}/${impronta}.${ricevuta.tipo}`;
+          const { error } = await supabase.storage.from(ARCHIVIO).upload(foto, new Blob([ricevuta.byte], { type: tipoFile }), { contentType: tipoFile, upsert: false });
           if (error && !/already exists|duplicate/i.test(error.message || "") && String(error.statusCode) !== "409") throw error;
         }
         const { data: r, error } = await registraPrelievo({ data, importo: cent / 100, foto, nota: nota.trim() || null, strumento: carta });
@@ -504,6 +514,41 @@ function IMieiContanti({ utente }) {
     setLavoro(false);
     if (error) { setErrore(erroreDiRete(error) ? t("Niente rete: riprova più tardi.") : error.message); return; }
     setFatto(okTesto); setAnnullaId(null); setMotivo(""); carica();
+  };
+
+  // v154 — ricevuta del bancomat letta come quella del POS (ordine del Dott. Bizzarri 30/11 16:57)
+  const nuovaRicevuta = async (file) => {
+    setErrore(""); setLavoro(true);
+    try {
+      let byte, tipo, testo = "", sparso = "";
+      if (file.type === "application/pdf" || /\.pdf$/i.test(file.name || "")) {
+        if (file.size > 20 * 1024 * 1024) throw new Error(t("Il PDF supera 20 MB"));
+        byte = new Uint8Array(await file.arrayBuffer()); tipo = "pdf";
+        const { pagine: pp } = await leggiPdf(byte);
+        testo = pp.map((x) => x.testo).join("\n");
+        if (testo.replace(/\s/g, "").length < 10) testo = (await Promise.all(pp.map((x) => leggiTesto(x.tela)))).join("\n");
+      } else {
+        const c = await raddrizzaDaSolo(await apriFoto(file, 1600));
+        byte = await jpegDa(c, 0.8); tipo = "jpg";
+        testo = await leggiTesto(c); sparso = await leggiTesto(c, "sparso");
+      }
+      const letto = leggiPagamento(testo, sparso);
+      setRicevuta({ byte, tipo, letto });
+      if (centesimi(importo) == null && letto.cent != null) setImporto((letto.cent / 100).toFixed(2).replace(".", ","));
+      if (letto.data && letto.data <= oggiRoma()) setData(letto.data);
+    } catch (e) { setErrore(t("La ricevuta non si apre") + ": " + (e.message || e)); }
+    setLavoro(false);
+  };
+  const avvisiRicevuta = () => {
+    const a = [];
+    if (!ricevuta) return a;
+    const l = ricevuta.letto || {};
+    const attese = cifreDi(carte.find((x) => x.nome === carta) || carta);
+    if (l.cent != null && cent != null && l.cent !== cent) a.push(["ko", t("La ricevuta dice {a}, tu hai scritto {b}: controlla", { a: euro(l.cent), b: euro(cent) })]);
+    if (attese && altraCarta(l.cifre, attese)) a.push(["ko", t("Questa ricevuta è della carta ****{c}: hai scelto lo strumento giusto?", { c: l.cifre })]);
+    if (l.data && data && l.data !== data) a.push(["giallo", t("La ricevuta è del {a}, tu hai scritto {b}: controlla", { a: dataIt(l.data), b: dataIt(data) })]);
+    if (l.cent == null) a.push(["giallo", t("Importo non letto sulla ricevuta: controlla a vista.")]);
+    return a;
   };
 
   const daConfermare = movimenti.filter((m) => m.tipo === "Consegna" && m.a_persona === utente && !m.confermata_il && !m.annullata_il);
@@ -573,8 +618,15 @@ function IMieiContanti({ utente }) {
             <input style={st.campo} type="date" value={data} max={oggiRoma()} onChange={(e) => setData(e.target.value)} />
             {modulo === "prelievo" && (ricevuta
               ? <Tasto pieno={false} colore={C.red} onClick={() => setRicevuta(null)}>{t("Togli la foto della ricevuta")}</Tasto>
-              : <SceltaFile accept="image/*" capture="environment" pieno={false} onFile={async (f) => { try { const c = await apriFoto(f, 1600); setRicevuta({ jpeg: await jpegDa(c, 0.75) }); } catch (e) { setErrore(e.message); } }}>📸 {t("Foto della ricevuta del bancomat (obbligatoria)")}</SceltaFile>)}
-            {ricevuta && <div style={{ ...st.piccolo, color: C.green }}>✓ {t("Foto della ricevuta pronta")}</div>}
+              : <>
+                  <div style={st.etichetta}>{t("Ricevuta del bancomat (obbligatoria)")}</div>
+                  <SceltaFile accept="image/*" capture="environment" pieno={false} onFile={nuovaRicevuta}>📸 {t("Scatta la foto")}</SceltaFile>
+                  <SceltaFile accept="image/*,application/pdf,.pdf" pieno={false} onFile={nuovaRicevuta}>📁 {t("Carica dal telefono")}</SceltaFile>
+                </>)}
+            {modulo === "prelievo" && lavoro && !ricevuta && <div style={st.piccolo}>{t("Leggo la ricevuta…")}</div>}
+            {modulo === "prelievo" && ricevuta && (() => { const l = ricevuta.letto || {}; return (
+              <div style={{ ...st.piccolo, color: C.green }}>✓ {t("Ricevuta pronta")} · {t("Letto")}: {l.cent != null ? euro(l.cent) : "—"}{l.cifre ? ` · ****${l.cifre}` : ""}{l.data ? ` · ${dataIt(l.data)}` : ""}</div>); })()}
+            {modulo === "prelievo" && avvisiRicevuta().map(([tipo, testo], i) => <Avviso key={i} tipo={tipo}>⚠ {testo}</Avviso>)}
             <label style={st.etichetta}>{t("Nota (facoltativa)")}</label>
             <input style={st.campo} value={nota} onChange={(e) => setNota(e.target.value)} />
             <Tasto grande colore={C.green} disabled={lavoro || (modulo === "prelievo" && (!ricevuta || !carta))} onClick={registra}>{lavoro ? t("Salvo…") : t("Registra")}</Tasto>

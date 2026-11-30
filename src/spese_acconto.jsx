@@ -167,7 +167,9 @@ export default function AnticipoNuovo({ utente, strumentoIniziale, onChiudi, onF
     }
     setLavoro(t("Raddrizzo la pagina…"));
     try {
-      const dritta = await raddrizzaDaSolo(await apriFoto(file));
+      // v154 — biancoNero vuole i punti dell'immagine, non la tela (prima la foto del documento non passava mai)
+      const tela = await raddrizzaDaSolo(await apriFoto(file));
+      const dritta = tela.getContext("2d").getImageData(0, 0, tela.width, tela.height);
       const bn = biancoNero(dritta);
       const jpeg = await jpegDa(bn, 0.7);
       setPagine((p) => [...p, { jpeg, w: bn.width, h: bn.height, anteprima: miniDa(bn) }]); setPdf(null);
